@@ -646,7 +646,7 @@ const server = http.createServer((req, res) => {
   sendFile(req, res, f);
 });
 /* fichiers statiques : lus une fois, gardés en mémoire (relus si modifiés) et envoyés compressés (index.html ≈ 800 Ko → ≈ 200 Ko) */
-const fcache = new Map();
+const fcache = new Map(), floading = new Map();   // floading : une seule lecture + compression à la fois par fichier
 function sendFile(req, res, f) {
   fs.stat(f, (e, st) => {
     if (e || !st.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Rocket Arena matchmaking server – OK (mets le jeu dans public/index.html pour le servir ici)'); }
@@ -658,13 +658,23 @@ function sendFile(req, res, f) {
       res.writeHead(200, h); res.end(req.method === 'HEAD' ? undefined : (gz ? ent.gz : ent.raw));
     };
     if (hit && hit.m === st.mtimeMs) return go(hit);
+    let wait = floading.get(f);
+    if (wait) return wait.push(done);                       // déjà en cours : on attend le même résultat (sinon une copie par visiteur en mémoire)
+    floading.set(f, wait = [done]);
     fs.readFile(f, (e2, d) => {
-      if (e2) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('introuvable'); }
-      const ent = { m: st.mtimeMs, raw: d, gz: null };
-      if (/^\.(html|js|css|json|svg)$/.test(ext) && d.length > 1024) { try { ent.gz = zlib.gzipSync(d, { level: 6 }); } catch (e3) {} }
-      if (d.length < 4 * 1024 * 1024) fcache.set(f, ent);
-      go(ent);
+      let ent = null;
+      if (!e2) {
+        ent = { m: st.mtimeMs, raw: d, gz: null };
+        if (/^\.(html|js|css|json|svg)$/.test(ext) && d.length > 1024) { try { ent.gz = zlib.gzipSync(d, { level: 6 }); } catch (e3) {} }
+        if (d.length < 4 * 1024 * 1024) fcache.set(f, ent);
+      }
+      floading.delete(f);
+      for (const cb of wait) cb(ent);
     });
+    function done(ent) {
+      if (!ent) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('introuvable'); }
+      go(ent);
+    }
   });
 }
 server.on('clientError', (err, sock) => { try { if (sock.writable) sock.end('HTTP/1.1 400 Bad Request\r\n\r\n'); else sock.destroy(); } catch (e) {} });
