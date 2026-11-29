@@ -12,6 +12,8 @@ const FILL_S = +process.env.FILL_SECONDS || 20;          // attente avant de com
 const MAX_CONN = +process.env.MAX_CONNECTIONS || 1000;
 const ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean); // vide = tout le monde
 const GRACE = +process.env.GRACE_SECONDS || 20;          // après une coupure réseau, la place du joueur est gardée pendant ce délai
+const EMPTY = Buffer.alloc(0);
+const { pipeline } = require('stream');
 const MAXMSG = 32768;
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const PUB = path.join(__dirname, 'public');
@@ -61,7 +63,7 @@ function parseFrame(b) {
 
 class Conn {
   constructor(sock) {
-    this.s = sock; this.id = ++nextId; this.buf = Buffer.alloc(0); this.alive = true; this.frag = null;
+    this.s = sock; this.id = ++nextId; this.buf = EMPTY; this.alive = true; this.frag = null;
     this.name = 'Joueur' + this.id; this.L = {}; this.mmr = 500; this.room = null; this.team = 0; this.qkeys = [];
     this.tokens = 400; this.tt = Date.now(); this.lastPong = Date.now();
     this.tok = crypto.randomBytes(8).toString('hex'); this.bye = false; this.ghostT = null; this.moved = false;
@@ -87,6 +89,7 @@ class Conn {
       this.frame(f);
       if (!this.alive) return;
     }
+    if (!this.buf.length) this.buf = EMPTY;                  // ne garde pas le dernier paquet reçu en mémoire pour chaque joueur
   }
   frame(f) {
     if (f.op === 8) { if (f.p.length) this.kill(); else this.drop(); return; }   // sans code : le client a coupé une connexion muette et va revenir
@@ -655,7 +658,11 @@ function sendFile(req, res, f) {
       const gz = ent.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
       const h = { 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600', 'Vary': 'Accept-Encoding' };
       if (gz) h['Content-Encoding'] = 'gzip';
-      res.writeHead(200, h); res.end(req.method === 'HEAD' ? undefined : (gz ? ent.gz : ent.raw));
+      res.writeHead(200, h);
+      if (req.method === 'HEAD') return res.end();
+      const body = gz ? ent.gz : ent.raw;
+      if (body) return res.end(body);
+      pipeline(fs.createReadStream(f), res, () => {});     // rare (client sans gzip) : lu sur le disque, par petits morceaux
     };
     if (hit && hit.m === st.mtimeMs) return go(hit);
     let wait = floading.get(f);
@@ -666,7 +673,7 @@ function sendFile(req, res, f) {
       if (!e2) {
         ent = { m: st.mtimeMs, raw: d, gz: null };
         if (/^\.(html|js|css|json|svg)$/.test(ext) && d.length > 1024) { try { ent.gz = zlib.gzipSync(d, { level: 6 }); } catch (e3) {} }
-        if (d.length < 4 * 1024 * 1024) fcache.set(f, ent);
+        if (d.length < 4 * 1024 * 1024) fcache.set(f, ent.gz ? { m: ent.m, raw: null, gz: ent.gz } : ent);   // en mémoire : seulement la version compressée
       }
       floading.delete(f);
       for (const cb of wait) cb(ent);
