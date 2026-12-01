@@ -1,0 +1,94 @@
+--- ra0/server.js	2026-12-01 16:54:28.838306639 +0000
++++ ra/server.js	2026-12-01 16:54:01.162642984 +0000
+@@ -5,7 +5,7 @@
+    - Groupes (4 joueurs max) : invitations entre amis ; les matchs privés ne se lancent QU'À PLUSIEURS, depuis un groupe
+    - Relais des messages de jeu (entrées, snapshots, buts) entre les joueurs d'une salle
+    - Sert aussi le jeu (dossier public/) pour que tout tienne dans un seul service */
+-const http = require('http'), crypto = require('crypto'), fs = require('fs'), path = require('path'), zlib = require('zlib');
++const http = require('http'), crypto = require('crypto'), fs = require('fs'), path = require('path');
+ 
+ const PORT = +process.env.PORT || 8080;
+ const FILL_S = +process.env.FILL_SECONDS || 20;          // attente avant de compléter avec des bots (hors classé)
+@@ -25,6 +25,21 @@
+ const randomMap = () => MAP_LIST[crypto.randomInt(MAP_LIST.length)];
+ const PARTY_MAX = 4, MAX_FRIENDS = 100, MAX_REQ = 50, INVITE_S = 60;
+ 
++/* GET minimal via http/https. Ne pas utiliser fetch() : il charge undici (+ son WebAssembly), ≈ +13 Mo de RAM résidente pour de bon,
++   dès le premier appel (première connexion d'un joueur avec compte, ou auto-ping de l'hébergeur). */
++function httpGet(url, timeout, max) {
++  return new Promise((resolve, reject) => {
++    let u; try { u = new URL(url); } catch (e) { return reject(e); }
++    const req = (u.protocol === 'http:' ? http : require('https')).get(u, { agent: false, timeout }, res => {
++      const parts = []; let n = 0;
++      res.on('data', d => { n += d.length; if (n > (max || 1 << 20)) req.destroy(new Error('réponse trop grosse')); else parts.push(d); });
++      res.on('end', () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, headers: res.headers, text: Buffer.concat(parts).toString('utf8') }));
++      res.on('error', reject);
++    });
++    req.on('timeout', () => req.destroy(new Error('délai dépassé')));
++    req.on('error', reject);
++  });
++}
+ const logErr = (where, e) => console.error('[' + new Date().toISOString() + '] ' + where + ' :', (e && e.stack) || e);
+ 
+ const MODES = { casual: [1, 2, 3], big: [4], ranked: [1, 2, 3], rk_hoops: [2], rk_rumble: [3], rk_drop: [3], rk_snow: [3], rk_heat: [2],
+@@ -209,9 +224,9 @@
+   certsP = (async () => {
+     try {
+       /* timeout : sans lui, un Google qui ne répond pas laissait TOUTES les connexions de compte en attente indéfiniment */
+-      const r = await fetch(CERT_URL, { signal: AbortSignal.timeout(8000) }); if (!r.ok) throw new Error('certificats ' + r.status);
+-      const m = /max-age=(\d+)/.exec(r.headers.get('cache-control') || '');
+-      certs = await r.json(); certsExp = Date.now() + (m ? +m[1] : 3600) * 1000; return certs;
++      const r = await httpGet(CERT_URL, 8000); if (!r.ok) throw new Error('certificats ' + r.status);
++      const m = /max-age=(\d+)/.exec(r.headers['cache-control'] || '');
++      certs = JSON.parse(r.text); certsExp = Date.now() + (m ? +m[1] : 3600) * 1000; return certs;
+     } catch (e) {
+       logErr('certificats Google', e);
+       if (certs) { certsExp = Date.now() + 60000; return certs; }   // panne passagère : on garde les anciens certificats (déjà vérifiés) et on réessaie dans 1 min
+@@ -654,6 +669,18 @@
+   fs.stat(f, (e, st) => {
+     if (e || !st.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Rocket Arena matchmaking server – OK (mets le jeu dans public/index.html pour le servir ici)'); }
+     const ext = path.extname(f).toLowerCase(), hit = fcache.get(f);
++    /* version .gz précompressée à côté du fichier (Dockerfile : gzip -9 -k) : envoyée en flux depuis le disque -> ni zlib chargé, ni copie gardée en RAM */
++    if (!hit && /^\.(html|js|css|json|svg)$/.test(ext) && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
++      try {
++        const sg = fs.statSync(f + '.gz');
++        if (sg.isFile() && sg.mtimeMs >= st.mtimeMs) {
++          res.writeHead(200, { 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Content-Encoding': 'gzip', 'Content-Length': sg.size,
++            'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600', 'Vary': 'Accept-Encoding' });
++          if (req.method === 'HEAD') return res.end();
++          return pipeline(fs.createReadStream(f + '.gz'), res, () => {});
++        }
++      } catch (e) {}
++    }
+     const go = ent => {
+       const gz = ent.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+       const h = { 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600', 'Vary': 'Accept-Encoding' };
+@@ -672,7 +699,7 @@
+       let ent = null;
+       if (!e2) {
+         ent = { m: st.mtimeMs, raw: d, gz: null };
+-        if (/^\.(html|js|css|json|svg)$/.test(ext) && d.length > 1024) { try { ent.gz = zlib.gzipSync(d, { level: 6 }); } catch (e3) {} }
++        if (/^\.(html|js|css|json|svg)$/.test(ext) && d.length > 1024) { try { ent.gz = require('zlib').gzipSync(d, { level: 6 }); } catch (e3) {} }
+         if (d.length < 4 * 1024 * 1024) fcache.set(f, ent.gz ? { m: ent.m, raw: null, gz: ent.gz } : ent);   // en mémoire : seulement la version compressée
+       }
+       floading.delete(f);
+@@ -707,7 +734,7 @@
+ });
+ /* hébergeur gratuit qui s'endort (Render…) : le serveur se « visite » lui-même toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render ; KEEPALIVE_URL pour un autre hébergeur) */
+ const SELF_URL = process.env.KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL || '';
+-if (SELF_URL && require.main === module) every('auto-ping', 600000, () => { fetch(SELF_URL.replace(/\/$/, '') + '/health', { signal: AbortSignal.timeout(10000) }).catch(() => {}); });
++if (SELF_URL && require.main === module) every('auto-ping', 600000, () => { httpGet(SELF_URL.replace(/\/$/, '') + '/health', 10000, 4096).catch(() => {}); });
+ 
+ /* dernier filet de sécurité : on journalise et on continue, au lieu de couper tous les joueurs d'un coup */
+ let crashes = 0;
+--- ra0/Dockerfile	2026-12-01 16:54:28.837880849 +0000
++++ ra/Dockerfile	2026-12-01 16:54:01.163024872 +0000
+@@ -2,7 +2,7 @@
+ WORKDIR /app
+ COPY --chown=node:node . .
+ ENV PORT=7860 DATA_DIR=/app/data
+-RUN mkdir -p /app/data && chown node:node /app /app/data
++RUN for f in index.html public/*.html; do [ -f "$f" ] && gzip -9 -kf "$f"; done; mkdir -p /app/data && chown node:node /app /app/data
+ VOLUME /app/data
+ EXPOSE 7860
+ USER node
