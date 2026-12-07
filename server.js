@@ -145,7 +145,7 @@ class Conn {
     this.fin();
   }
   fin() {
-    this.alive = false; ctlLeave(this); clearTimeout(this.ghostT); this.ghostT = null; ghosts.delete(this.id); conns.delete(this);
+    this.alive = false; clearTimeout(this.ghostT); this.ghostT = null; ghosts.delete(this.id); conns.delete(this);
     const u = this.uid, a = this.acct;
     unqueue(this); leaveRoom(this); leaveParty(this);
     if (u && online.get(u) === this) {
@@ -549,22 +549,6 @@ function tickSocial() {
   for (const c of online.values()) { if (!c.acct) continue; const st = stOf(c); if (st !== c.lastSt) { c.lastSt = st; pushSt(c, st); } }
 }
 
-/* ---------- manette téléphone : relais PC <-> téléphone d'un même compte (secours quand la liaison directe WebRTC est impossible) ---------- */
-const ctlRooms = new Map();      // uid -> Set<Conn> (PC et téléphones du même compte, vérifié par jeton Firebase)
-function ctlSt(u) {
-  const s = ctlRooms.get(u); if (!s) return;
-  let pc = 0, phone = 0; for (const o of s) { if (o.ctlRole === 'pc') pc++; else phone++; }
-  const b = JSON.stringify({ t: 'ctl_st', pc, phone });
-  for (const o of s) o.raw(b);
-}
-function ctlLeave(c) {
-  const u = c.ctlUid; if (!u) return;
-  c.ctlUid = null;
-  const s = ctlRooms.get(u); if (!s) return;
-  s.delete(c);
-  if (s.size) ctlSt(u); else ctlRooms.delete(u);
-}
-
 /* ---------- messages ---------- */
 const RELAY_ALL = { in: 1 }, RELAY_HOST = { snap: 1, goal: 1, kick: 1 };
 function handle(c, m, str) {
@@ -658,25 +642,6 @@ function handle(c, m, str) {
       break;
     }
     case 'leave': unqueue(c); leaveRoom(c); if (c.party) partyBcast(c.party); break;
-    case 'ctl_join': {                                       // le PC ou le téléphone rejoint le relais de son compte
-      const role = m.role === 'pc' ? 'pc' : 'phone';
-      verifyIdToken(m.auth).then(u => {
-        if (!c.alive) return;
-        ctlLeave(c);
-        let s = ctlRooms.get(u.uid); if (!s) { s = new Set(); ctlRooms.set(u.uid, s); }
-        if (s.size >= 8) return c.send({ t: 'ctl_err' });    // 8 appareils max par compte
-        c.ctlUid = u.uid; c.ctlRole = role; s.add(c); ctlSt(u.uid);
-      }, () => { c.send({ t: 'ctl_err' }); });
-      break;
-    }
-    case 'ctl_in': {                                         // état de la manette : téléphone -> PC du même compte
-      if (!c.ctlUid || c.ctlRole !== 'phone' || str.length > 300) return;
-      const s = ctlRooms.get(c.ctlUid); if (!s) return;
-      const b = Buffer.from(str);
-      for (const o of s) if (o !== c && o.ctlRole === 'pc' && o.alive && o.s.writableLength < 65536) o.write(1, b);   // client lent : on saute les états périmés
-      break;
-    }
-    case 'ctl_leave': ctlLeave(c); break;
   }
 }
 
